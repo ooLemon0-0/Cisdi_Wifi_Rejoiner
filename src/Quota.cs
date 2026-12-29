@@ -46,7 +46,8 @@ public sealed class UsageInfo {
         return Parse(data,at,true);
     }
     public int UsageLevel(){
-        foreach(int v in new[]{100,95,90,80})if((decimal)Used*100>=(decimal)Total*v)return v;
+        if(Left>0&&Left<=G&&(decimal)Used*100>=(decimal)Total*99)return 99;
+        foreach(int v in new[]{100,98,95,90,80,70})if((decimal)Used*100>=(decimal)Total*v)return v;
         return 0;
     }
     public int ExpiryLevel(long now){
@@ -61,43 +62,48 @@ public sealed class UsageInfo {
         return (long)Math.Ceiling(s/86400.0)+" 天内到期";
     }
 }
-public sealed class QuotaCache {
+public sealed partial class QuotaCache {
     public const int Interval=21600;
     public string Key="";
     public long Attempt;
     public bool Failed;
     public string Issue="";
     public UsageInfo Usage;
-    public bool Due(long now){return Attempt==0||now-Attempt>=Interval;}
     public bool Adopt(UsageInfo usage){
         if(usage==null||!usage.Valid)return false;
         if(Usage!=null&&Usage.Valid&&(Usage.Updated>usage.Updated||Usage.Updated==usage.Updated&&(!usage.Remote||Usage.Remote)))return false;
-        Usage=usage;return true;
+        Track(usage);Usage=usage;return true;
     }
 }
 public sealed class QuotaReminder {
     public string Key="";
-    public int Level,Expiry;
+    public int Level,Expiry,Pace;
+    public long PaceAt;
     public long LastUsed,LastTotal,LastExpiry,LastUpdate,StaleStamp=-1;
-    public string Advance(string key,UsageInfo u,long now){
+    public string Advance(string key,UsageInfo u,long now,Forecast forecast=null){
         if(u==null||!u.Valid)return "";
         if(Key!=key){
-            Key=key;Level=Expiry=0;LastUsed=LastTotal=LastExpiry=LastUpdate=0;StaleStamp=-1;
+            Key=key;Level=Expiry=Pace=0;PaceAt=0;LastUsed=LastTotal=LastExpiry=LastUpdate=0;StaleStamp=-1;
         }
         if(u.Updated<LastUpdate)return "";
         // A later bill can reflect a monthly reset even when the subscription expiry is unchanged.
         if(LastTotal!=u.Total||(u.Updated>LastUpdate&&u.Used<LastUsed&&
-               (u.Percent<70||LastUsed-u.Used>=u.Total/10)))Level=0;
+               (u.Percent<70||LastUsed-u.Used>=u.Total/10))){Level=Pace=0;PaceAt=0;}
         if(u.Expires!=LastExpiry)Expiry=0;
         LastUsed=u.Used;LastTotal=u.Total;LastExpiry=u.Expires;LastUpdate=u.Updated;
         int use=u.UsageLevel(),exp=u.ExpiryLevel(now);
         bool a=use>Level,b=exp>Expiry,c=u.Stale(now)&&StaleStamp!=u.Updated;
         Level=Math.Max(Level,use);Expiry=Math.Max(Expiry,exp);
         if(c)StaleStamp=u.Updated;
-        if(!a&&!b&&!c)return "";
+        int risk=forecast==null||u.Stale(now)||u.Left==0||exp==4?0:forecast.Risk;
+        bool fast=risk>0&&(risk>Pace||now-PaceAt>=43200&&u.Updated>PaceAt);
+        if(fast){Pace=risk;PaceAt=now;}
+        if(!a&&!b&&!c&&!fast)return "";
         if(a&&b)return "余量及到期提醒";
         if(b)return exp==4?"套餐已到期":"套餐即将到期";
-        if(a)return use==100?"套餐流量已用完":"已用达到 "+use+"%";
+        if(a&&use==100)return "套餐流量已用完";
+        if(fast)return risk>=3?"流量可能很快用尽":"流量消耗较快";
+        if(a)return use==99?"套餐余量 ≤ 1 G":"已用 "+use+"% 以上";
         return "用量记录待更新";
     }
 }

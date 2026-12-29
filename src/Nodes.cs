@@ -129,10 +129,10 @@ public partial class MonitorApp {
             else Box(row,6,44,634,1,0,Line);
             var txt=Label(row,12,12,220,Clean(n),13,current?Mint:Text,current);
             txt.IsHitTestVisible=true;
-            txt.ToolTip=Clean(n)+"\n"+sc.Data.Count+" 次记录"+(sc.Data.Count==0?"":"   ·   "+new DateTime(sc.Data.Last().At*TimeSpan.TicksPerSecond,DateTimeKind.Utc).ToLocalTime().ToString("MM-dd HH:mm"));
+            txt.ToolTip=Clean(n)+"\n"+sc.FreshCount+" 次参与评分，24 小时内 "+sc.Data.Count+" 次记录"+(sc.Data.Count==0?"":"   ·   "+new DateTime(sc.Data.Last().At*TimeSpan.TicksPerSecond,DateTimeKind.Utc).ToLocalTime().ToString("MM-dd HH:mm"));
             Label(row,239,12,63,sc.Value<0?"—":sc.Value.ToString(),13,sc.Value>=75?Mint:Dim,true);
             Label(row,303,12,82,DelayText(sc),13,sc.Last<0?Amber:Text);
-            Label(row,398,12,65,sc.Data.Count==0?"—":sc.Success.ToString("0")+"%",13,Dim);
+            Label(row,398,12,65,sc.FreshCount==0?"—":sc.Success.ToString("0")+"%",13,Dim);
             Label(row,477,12,77,sc.Jitter<0?"—":sc.Jitter+" ms",13,Dim);
             if(current)Label(row,568,12,63,"使用中",13,Mint,true);
             else{
@@ -196,7 +196,7 @@ void StoreModes(){
         Skin(scroll);
         Box(page,25,502,670,1,0,Line);
         panelStatus=Label(page,26,517,458,"",13,Lilac,true);
-        Label(page,26,544,439,"按 Wi-Fi 分开统计最近 7 天，每个节点最多保留 40 次记录。",12,Dim);
+        Label(page,26,544,445,"仅近 1 小时参与评分，权重每 10 分钟减半，连续异常优先降分。",12,Dim);
         Label(page,26,565,440,"快速和全部测速都只更新评分，点击「换节点」才会手动切换。",12,Grey);
         refreshBtn=ActionButton(page,487,532,86,36,"","刷新","仅读取本机状态",()=>{infoUntil=0;ReadLocal();},ButtonFill,Text,13);
         stopBtn=ActionButton(page,487,532,86,36,"","停止","取消本次检测",StopJobs,ButtonFill,Amber,13);

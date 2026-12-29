@@ -74,7 +74,7 @@ public sealed class DeviceConfig {
     public const string Location=@"config\device.json";
     public static DeviceConfig Current=new DeviceConfig();
     public string First="",Second="",ApprovedHost="",ApprovedProfile="",ProfileLabel="";
-    public bool AutoUpdates=true;
+    public bool AutoUpdates=true,AdaptiveQuota=false;
     public string ApprovedDevice="";
     public static string LocalId{get{
         using(var user=WindowsIdentity.GetCurrent())return Store.Id(Environment.MachineName+"/"+user.User.Value);

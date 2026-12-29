@@ -24,7 +24,11 @@ internal static class LocalProfile {
     static byte[] Utf8(string v){return Encoding.UTF8.GetBytes(v+"\0");}
     static string Field(IntPtr stmt,int i){return Marshal.PtrToStringUni(sqlite3_column_text16(stmt,i))??"";}
     public static UsageInfo Read(bool includeAddress,out string key,out string address){
-        key=address="";
+        string unused;
+        return Read(includeAddress,out key,out address,out unused);
+    }
+    public static UsageInfo Read(bool includeAddress,out string key,out string address,out string profile){
+        key=address=profile="";
         var file=Path.Combine(Path.GetDirectoryName(Endpoint.Pref),"database.sqlite");
         if(!File.Exists(file))throw new Offline("未找到 FlClash 订阅记录");
         var db=IntPtr.Zero;var stmt=IntPtr.Zero;
@@ -42,7 +46,9 @@ internal static class LocalProfile {
             if(named&&sqlite3_bind_text(stmt,1,Utf8(label),-1,new IntPtr(-1))!=0)throw new Offline("无法匹配订阅");
             int rc=sqlite3_step(stmt);
             if(rc!=Row)throw new Offline(rc==Done?"未找到匹配的在线订阅":"订阅正在更新");
-            string id=Store.Id(DeviceConfig.PlanName+"/"+sqlite3_column_int64(stmt,0));
+            string selected=sqlite3_column_int64(stmt,0).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            string id=Store.Id(DeviceConfig.PlanName+"/"+selected);
+            profile=Store.Id(selected);
             long at=sqlite3_column_int64(stmt,1);string data=Field(stmt,2);
             string target=includeAddress?Field(stmt,3):"";
             rc=sqlite3_step(stmt);
@@ -59,6 +65,7 @@ public sealed class PlanRead {
     public QuotaCache Cache=new QuotaCache();
     public string Status="";
     public bool Connected;
+    public string Profile="";
 }
 public static class QuotaSource {
     const string CachePath=@"data\quota.json";
@@ -114,7 +121,7 @@ public static class QuotaSource {
         return "同步失败";
     }
     // Synchronous worker only, never held on the WPF thread. Reserve the time slot before sending.
-    public static PlanRead Check(bool allowOnline){
+    public static PlanRead Check(bool allowOnline,bool adaptive=false,int risk=0,string hintKey=""){
         var r=new PlanRead();
         if(Store.Demo)return r;
         allowOnline=allowOnline&&DeviceConfig.Bound;
@@ -127,14 +134,16 @@ public static class QuotaSource {
                 if(cache.Usage!=null&&!cache.Usage.Valid)cache.Usage=null;
                 r.Cache=cache;
                 string key,url;
-                var local=LocalProfile.Read(allowOnline&&cache.Due(UsageInfo.Now),out key,out url);
+                if(cache.Key!=hintKey)risk=0;
+                var local=LocalProfile.Read(allowOnline&&cache.Due(UsageInfo.Now,adaptive,risk),out key,out url,out r.Profile);
                 r.Connected=true;
                 if(key!=cache.Key){
-                    long reserved=cache.Attempt;
+                    risk=0;long reserved=cache.Attempt;
                     r.Cache=cache=new QuotaCache{Key=key,Attempt=reserved};
                 }
                 bool changed=cache.Adopt(local);
-                if(allowOnline&&cache.Due(UsageInfo.Now)&&url.Length>0){
+                if(changed)risk=0;
+                if(allowOnline&&cache.Due(UsageInfo.Now,adaptive,risk)&&url.Length>0){
                     Uri address;
                     if(!Uri.TryCreate(url,UriKind.Absolute,out address)||key!=DeviceConfig.Current.ApprovedProfile||!Approved(address)){
                         r.Status="订阅已变化，请重新授权";

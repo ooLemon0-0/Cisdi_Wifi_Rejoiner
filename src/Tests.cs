@@ -66,6 +66,7 @@ public class Tests {
         PortableTests.Run(Expect);
         TrafficTests.Run(Expect);
         PlanTests.Run(Expect);
+        AdaptiveTests.Run(Expect);
         Scenarios.Run(Expect).GetAwaiter().GetResult();
     }
     static bool Blocked(string target){

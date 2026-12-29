@@ -110,38 +110,74 @@ public class Score {
     public List<Reading> Data=new List<Reading>();
     public long Hold,LastPassive,LastProof;
     public double BestKbps;
+    public const int HistorySeconds=86400,Window=3600,HalfLife=600;
     public void Purge(){
         if(Data==null)Data=new List<Reading>();
-        long now=Store.Now;Data.RemoveAll(x=>x==null||x.At<now-604800||x.At>now+60);
+        long now=Store.Now;
+        Data.RemoveAll(x=>x==null||x.At<now-HistorySeconds||x.At>now+60);
+        // Stable ordering matters when a delayed passive reading arrives after a local test.
+        if(Data.Count>1)Data=Data.OrderBy(x=>x.At).ToList();
         if(Data.Count>40)Data.RemoveRange(0,Data.Count-40);
-        if(LastProof<now-604800){LastProof=0;BestKbps=0;}
+        if(LastProof<now-HalfLife||LastProof>now+60){LastProof=0;BestKbps=0;}
+        if(LastPassive>now+60)LastPassive=0;
     }
     public void Add(int ms,bool own=true,long at=0){
-        long t=at==0?Store.Now:at;
+        long now=Store.Now,t=at==0?now:at;
+        if(t<now-HistorySeconds||t>now+60)return;
         if(!own){
-            if(t<=LastPassive||t<Store.Now-604800||t>Store.Now+60)return;
+            if(t<=LastPassive)return;
             LastPassive=t;
             if(Data.Any(x=>Math.Abs(x.At-t)<=4))return;
         }
         Data.Add(new Reading{At=t,Ms=ms>0&&ms<65535?ms:-1,Own=own});
         Purge();
     }
-    [ScriptIgnore] public int Last {get{return Data.Count==0?0:Data.Last().Ms;}}
-    [ScriptIgnore] public double Success {get{return Data.Count==0?0:100.0*Data.Count(x=>x.Ms>0)/Data.Count;}}
-    [ScriptIgnore] public int Jitter {get{
-        var v=Data.Where(x=>x.Ms>0).Select(x=>x.Ms).ToArray();
-        if(v.Length<2)return -1;
-        return (int)v.Skip(1).Select((x,i)=>Math.Abs(x-v[i])).Average();
-    }}
-    [ScriptIgnore] public int Value {get{
-        if(Data.Count==0)return -1;
-        var ok=Data.Where(x=>x.Ms>0).ToList();if(ok.Count==0)return 0;
-        double delay=ok.Average(x=>x.Ms),recent=Data.Skip(Math.Max(0,Data.Count-5)).Average(x=>x.Ms>0?1:0);
-        double raw=35*Success/100+25*Math.Exp(-delay/650)+15*(Jitter<0?.60:Math.Exp(-Jitter/220.0))+15*recent;
-        return (int)Math.Round(BestKbps>0?raw+10*Math.Min(1,BestKbps/5000):raw/0.90);
-    }}
+    public bool ObserveTransfer(double kb,long now){
+        if(kb<=64||Double.IsNaN(kb)||Double.IsInfinity(kb))return false;
+        if(LastProof>0&&now-LastProof<HalfLife&&kb<=BestKbps)return false;
+        BestKbps=Math.Round(kb,1);LastProof=now;return true;
+    }
+    [ScriptIgnore] public int FreshCount {get{long from=Store.Now-Window;return Data.Count(x=>x.At>=from);}}
+    [ScriptIgnore] public int Last {get{return Data.Count==0||Data.Last().At<Store.Now-Window?0:Data.Last().Ms;}}
+    struct Measures {public double Success;public int Jitter,Value;}
+    static double Weight(long age){return Math.Pow(.5,Math.Max(0,age)/(double)HalfLife);}
+    Measures Measure(long now){
+        double total=0,good=0,sum=0,diff=0,pairs=0,prevWeight=0;
+        int prev=0,badTail=0;
+        long latest=0;
+        foreach(var r in Data){
+            long age=now-r.At;
+            if(age>Window||age< -60)continue;
+            double w=Weight(age);
+            latest=r.At;total+=w;
+            badTail=(r.Ms<=0||r.Ms>=1500)?badTail+1:0;
+            if(r.Ms<=0)continue;
+            good+=w;sum+=r.Ms*w;
+            if(prev>0){double weight=Math.Min(prevWeight,w);diff+=Math.Abs(prev-r.Ms)*weight;pairs+=weight;}
+            prev=r.Ms;prevWeight=w;
+        }
+        var m=new Measures{Value=-1,Jitter=-1};
+        if(total==0)return m;
+        if(good==0){m.Value=0;return m;}
+        m.Success=100*good/total;
+        if(pairs>0)m.Jitter=(int)Math.Round(diff/pairs);
+        double quality=50*good/total+30*Math.Exp(-sum/good/650)+
+            15*(pairs==0?.60:Math.Exp(-m.Jitter/220.0))+5;
+        if(BestKbps>0&&now-LastProof<HalfLife&&LastProof<=now)
+            quality+=Math.Min(5,BestKbps/1000)*Weight(now-LastProof);
+        quality=Math.Min(100,quality);
+        // An old batch of successes must not hide a current outage.
+        if(badTail>=2)quality=Math.Min(20,quality);
+        else if(badTail==1)quality=Math.Min(55,quality);
+        double confidence=Math.Pow(.5,Math.Max(0,now-latest)/1200.0);
+        m.Value=(int)Math.Round(35+(quality-35)*confidence);
+        return m;
+    }
+    [ScriptIgnore] public double Success {get{return Measure(Store.Now).Success;}}
+    [ScriptIgnore] public int Jitter {get{return Measure(Store.Now).Jitter;}}
+    [ScriptIgnore] public int Value {get{return Measure(Store.Now).Value;}}
     [ScriptIgnore] public bool Cooling {get{return Hold>Store.Now;}}
-    [ScriptIgnore] public int Sort {get{return Cooling?-100:Value<0?35:Value-(Data.Last().At<Store.Now-3600?12:0);}}
+    [ScriptIgnore] public int Sort {get{if(Cooling)return -100;int value=Value;return value<0?35:value;}}
 }
 public class Book {
     public Dictionary<string,Score> Ratings=Store.Load<Dictionary<string,Score>>(@"data\nodes.json");

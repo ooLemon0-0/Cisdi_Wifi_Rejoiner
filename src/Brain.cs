@@ -23,6 +23,7 @@ public partial class MonitorApp {
     static int StatusTest(bool testCurrent){
         var lines=new List<string>();
         int code=0;
+        string controllerProfile="";
         try{
             var n=Native.Read();
             lines.Add("Company network = "+n.Ready+" | Saved profiles = "+(n.Ready&&Native.HasProfiles(n.Adapter)));
@@ -30,6 +31,7 @@ public partial class MonitorApp {
         try{
             var c=new Control();var ct=CancellationToken.None;
             var s=c.Read("",ct).GetAwaiter().GetResult();
+            controllerProfile=s.Profile;
             lines.Add("Controller OK | mode = "+s.Mode+" | selectors = "+s.Groups.Count+
               " | candidates = "+(s.Group==null?0:s.Group.Nodes.Count)+" | leaf selected = "+(s.Group!=null&&s.Group.DirectChoice));
             var raw=c.Connections(ct).GetAwaiter().GetResult();
@@ -44,11 +46,14 @@ public partial class MonitorApp {
         }catch(Offline o){lines.Add(o.Message);code=2;}
         catch(Exception e){lines.Add("Controller unavailable ("+e.GetType().Name+")");code=3;}
         try{
-            string key,unused;
-            var local=LocalProfile.Read(false,out key,out unused);
+            string key,unused,billed;
+            var local=LocalProfile.Read(false,out key,out unused,out billed);
             var cached=Store.Load<QuotaCache>(@"data\quota.json");
             lines.Add("Local subscription = "+(local!=null)+" | Preserved cache = "+(cached.Key==key&&cached.Usage!=null)
                 +" | Authorized profile = "+(DeviceConfig.Bound&&key==DeviceConfig.Current.ApprovedProfile));
+            bool adaptive=DeviceConfig.Current.AdaptiveQuota;
+            lines.Add("Meter profile matches = "+(controllerProfile==billed)+" | Adaptive mode = "+adaptive+
+                " | Bill-based interval (min) = "+cached.Cadence(UsageInfo.Now,adaptive)/60);
         }catch{lines.Add("Local subscription unavailable");}
         Directory.CreateDirectory(Store.FileAt("work"));
         File.WriteAllLines(Store.FileAt(@"work\status.txt"),lines,System.Text.Encoding.UTF8);
@@ -74,7 +79,7 @@ public partial class MonitorApp {
     }
     void NetworkChanged(string name){
         StopJobs();
-        ai.Clear();snap=null;networkSince=Store.Now;readAt=flowAt=0;infoUntil=0;
+        quotaMeter.Clear();ai.Clear();snap=null;networkSince=Store.Now;readAt=flowAt=0;infoUntil=0;
         offline="正在读取本机状态";revision++;
     }
     void Note(string text,int seconds=24){info=text;infoUntil=Clock.Now+seconds;}
@@ -101,7 +106,7 @@ public partial class MonitorApp {
         }
     }
     void Lost(Exception e){
-        ai.Clear();snap=null;offline=e is Offline?e.Message:"本机接口暂不可用";
+        quotaMeter.Clear();ai.Clear();snap=null;offline=e is Offline?e.Message:"本机接口暂不可用";
         flows.Clear();clues.Clear();proxyAlarm=0;flowTime=0;
         readAt=Clock.Now+15;revision++;
     }
@@ -124,6 +129,10 @@ public partial class MonitorApp {
             var raw=await Task.Run(()=>api.Connections(CancellationToken.None));
             if(token!=generation||ended||!opt.Enabled||!last.Ready||snap==null||locked||busy||trafficIdle)return;
             double now=Clock.Now;
+            if((opt.QuotaAlerts||DeviceConfig.Current.AdaptiveQuota)&&!planBusy&&snap.Key==key){
+                try{quotaMeter.Read(raw,DateTimeOffset.UtcNow,snap,plan.Profile,Usage);}
+                catch{quotaMeter.Clear();}
+            }
             if(display&&window.IsVisible){
                 try{ai.Read(raw,now,DateTimeOffset.UtcNow);}
                 catch(Offline){ai.Clear();}
@@ -133,9 +142,7 @@ public partial class MonitorApp {
             var f=flows.Read(raw,node);
             if(flowTime>0&&now-flowTime<12&&now>flowTime){
                 var sc=book.Get(node);double kb=f.Rx*.008/(now-flowTime);
-                if(kb>sc.BestKbps&&kb>64){
-                    sc.BestKbps=Math.Round(kb,1);sc.LastProof=Store.Now;book.Dirty=true;
-                }
+                if(sc.ObserveTransfer(kb,Store.Now))book.Dirty=true;
                 if(clues.Proxy(f)||Evidence.SlowHistory(sc,f))proxyAlarm=now+7;
             }
             flowTime=now;flowAt=now+5;

@@ -16,14 +16,15 @@ class PlanTests {
         ok("quota refuses duplicate and overflowing counters",UsageInfo.Header("upload=1;upload=2;download=1;total=10",now)==null&&UsageInfo.Header("upload=9223372036854775807;download=1;total=10",now)==null);
         ok("quota rejects insecure, changed and non-default endpoints",!QuotaSource.Approved(new Uri("http://example.org/"))&&!QuotaSource.Approved(new Uri("https://user:pass@example.org"))&&!QuotaSource.Approved(new Uri("https://example.org:5555"))&&!QuotaSource.Approved(new Uri("https://example.org")));
         var cache=new QuotaCache{Attempt=now,Failed=true};
-        ok("quota hard 6h cooldown even on failure and clock rollback",!cache.Due(now+21599)&&!cache.Due(now-3600)&&cache.Due(now+21600));
+        ok("standard mode keeps 6h cooldown on failure and clock rollback",!cache.Due(now+21599)&&!cache.Due(now-3600)&&cache.Due(now+21600));
         cache.Adopt(q);
         ok("old local bill cannot overwrite fresh provider report",!cache.Adopt(Plan(70,now-1000))&&cache.Usage==q);
         var reboot=Store.Codec().Deserialize<QuotaCache>(Store.Codec().Serialize(cache));
         ok("quota state survives restart",!reboot.Due(now+100)&&reboot.Usage.Used==q.Used);
         ok("newer reset beats old higher value",cache.Adopt(Plan(1,now+1))&&cache.Usage.Left==149*UsageInfo.G);
         var r=new QuotaReminder();
-        ok("no early notification below 80 percent",r.Advance("p",Plan(119,now-60),now)=="");
+        ok("no early notification below 70 percent",r.Advance("p",Plan(104,now-90),now)=="");
+        ok("warn at 45 G, then deduplicate",r.Advance("p",Plan(105,now-75),now).Contains("70%")&&r.Advance("p",Plan(119,now-60),now)=="");
         ok("80 percent once",r.Advance("p",Plan(120,now-50),now).Contains("80%")&&r.Advance("p",Plan(121,now-40),now)=="");
         r=Store.Codec().Deserialize<QuotaReminder>(Store.Codec().Serialize(r));
         ok("relaunch suppresses duplicate quota alarm",r.Advance("p",Plan(121,now-40),now)=="");
