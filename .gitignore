@@ -1,0 +1,16 @@
+# Publish only reviewed sources, build scripts, documentation and synthetic previews.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/package.ps1
+!/src/
+/src/*
+!/src/*.cs
+!/src/build.ps1
+!/src/wifi.ico
+!/docs/
+/docs/*
+!/docs/main.png
+!/docs/widget.png
+!/docs/device.png
