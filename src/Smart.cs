@@ -62,7 +62,7 @@ public sealed class NodeNotice {
         }
     }}
 }
-public class Optimizer {
+public partial class Optimizer {
     public const string First="https://www.gstatic.com/generate_204";
     public const string Second="https://cp.cloudflare.com/generate_204";
     readonly IControl api;readonly Book book;readonly Options opt;
@@ -141,14 +141,17 @@ public class Optimizer {
             Progress("验证指定节点");
             if(await Test(chosen,First,ct)<0&&await Test(chosen,Second,ct)<0)return "指定节点未通过验证";
         }else{
-            var pool=Rank(g).Where(n=>n!=origin&&!book.Get(n).Cooling).Take(9).ToList();
+            int siteBudget=auto&&!RecentGptUse?0:3;
+            var pool=Candidates(g).Take(9).ToList();
             for(int offset=0;offset<pool.Count&&winner==null;offset+=3){
                 var wave=pool.Skip(offset).Take(3).ToArray();
                 await Scan(g,wave,ct);
-                var good=wave.Where(n=>book.Get(n).Last>0).OrderByDescending(n=>book.Get(n).Sort).ThenBy(n=>book.Get(n).Last);
-                foreach(var candidate in good){
-                    int primary=book.Get(candidate).Last;
-                    if(auto&&!hard&&primary>reference*.8)continue;
+                var good=wave.Where(n=>book.Get(n).Last>0&&(!auto||hard||book.Get(n).Last<=reference*.8)).ToArray();
+                if(siteBudget>0&&good.Length>0){
+                    Progress("比较 ChatGPT 响应时间");
+                    siteBudget-=await MeasureGpt(g,good,siteBudget,!auto,ct);
+                }
+                foreach(var candidate in good.OrderByDescending(n=>book.Get(n).Sort).ThenBy(n=>book.Get(n).Last)){
                     Progress("复核备用节点");
                     int second=await Test(candidate,Second,ct);
                     if(second<=0||auto&&!hard&&second>reference*.8)continue;

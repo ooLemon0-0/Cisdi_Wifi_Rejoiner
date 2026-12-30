@@ -12,6 +12,7 @@
 !/docs/
 /docs/*
 !/docs/main.png
+!/docs/nodes.png
 !/docs/widget.png
 !/docs/device.png
 !/docs/quota.png

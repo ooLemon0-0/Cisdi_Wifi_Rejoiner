@@ -67,6 +67,7 @@ public class Tests {
         TrafficTests.Run(Expect);
         PlanTests.Run(Expect);
         AdaptiveTests.Run(Expect);
+        GptTests.Run(Expect).GetAwaiter().GetResult();
         Scenarios.Run(Expect).GetAwaiter().GetResult();
     }
     static bool Blocked(string target){

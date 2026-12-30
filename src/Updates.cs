@@ -9,9 +9,9 @@ using System.Threading.Tasks;
 
 [assembly:AssemblyTitle("双网助手")]
 [assembly:AssemblyProduct("NetworkAssistant")]
-[assembly:AssemblyVersion("3.5.1.0")]
-[assembly:AssemblyFileVersion("3.5.1.0")]
-[assembly:AssemblyInformationalVersion("3.5.1")]
+[assembly:AssemblyVersion("3.6.0.0")]
+[assembly:AssemblyFileVersion("3.6.0.0")]
+[assembly:AssemblyInformationalVersion("3.6.0")]
 
 namespace OfficeWifi {
 public sealed class ReleaseState {

@@ -15,7 +15,7 @@ try {
     $archive = [IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Create,$true)
     try {
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,$exe,'NetworkAssistant.exe')
-        foreach ($name in 'README.md','docs/main.png','docs/widget.png','docs/device.png','docs/quota.png','docs/quota-warning.png') {
+        foreach ($name in 'README.md','docs/main.png','docs/nodes.png','docs/widget.png','docs/device.png','docs/quota.png','docs/quota-warning.png') {
             [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,(Join-Path $PSScriptRoot $name),$name)
         }
     } finally { $archive.Dispose() }

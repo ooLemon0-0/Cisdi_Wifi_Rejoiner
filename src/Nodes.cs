@@ -20,6 +20,15 @@ public partial class MonitorApp {
         return v==""?"未命名":v;
     }
     static string DelayText(Score sc){return sc==null||sc.Last==0?"待测":sc.Last<0?"超时":sc.Last+" ms";}
+    static string GptText(Score sc){
+        if(sc.GptLast==0)return sc.LastGptAttempt>Store.Now-Score.Window?"无结果":"待测";
+        return sc.GptLast<0?"未连通":sc.GptLast+" ms";
+    }
+    static string GptTip(Score sc){
+        string last=sc.GptLast==0?"暂无有效样本":"最近一次计分  "+new DateTime(sc.GptData.Last().At*TimeSpan.TicksPerSecond,DateTimeKind.Utc).ToLocalTime().ToString("HH:mm:ss");
+        if(sc.GptLast!=0&&sc.LastGptAttempt>sc.GptData.Last().At)last+="（保留上次结果）";
+        return "点击单测 chatgpt.com，不切换节点\n"+last+"  ·  同一节点 60 秒内复用结果";
+    }
     void BuildNodeStrip(Canvas a,bool small){
         if(small){
             At(a,Symbol("pulse",Lilac,16),17,152);
@@ -64,7 +73,7 @@ public partial class MonitorApp {
         var rating=LeafReady?book.Get(g.Now):null;
         string delay=DelayText(rating);
         string line=working?progress:Clock.Now<infoUntil?info:g!=null?
-            modeTitle+"   ·   "+g.Nodes.Count+" 个节点"+(rating!=null?"   ·   "+delay+(rating.Value>=0?"   ·   "+rating.Value+" 分":""):""):
+            modeTitle+(rating!=null?"   ·   通用 "+delay+"   ·   GPT "+GptText(rating)+(rating.Value>=0?"   ·   "+rating.Value+" 分":""):"   ·   "+g.Nodes.Count+" 个节点"):
             !opt.Enabled?"在节点管理中开启联动":!last.Ready?"仅在两个指定的网络上启用":snap==null?"工具  ›  常规  ›  入站  ›  外部控制器":"在节点管理中检查策略组";
         nodeName.Text=cur;nodeLine.Text=line;
         smallName.Text=cur;smallMs.Text=working?"检测中":rating==null?"":delay;
@@ -76,7 +85,7 @@ public partial class MonitorApp {
         panelTitle.Text=cur;
         panelDesc.Text=g==null?(snap==null?"仅连接本机 127.0.0.1 控制端口":"请选择手动策略组"):
             Clean(g.Name)+"  ·  "+g.Nodes.Count+" 个节点   /   "+last.Name+"   ·   "+modeTitle;
-        panelStatus.Text=working?progress:Clock.Now<infoUntil?info:!ProxyAvailable?"开启后自动识别，无需填写密钥":"按需验证，平时仅读取本机状态";
+        panelStatus.Text=working?progress:Clock.Now<infoUntil?info:!ProxyAvailable?"开启后自动识别，无需填写密钥":"点击 GPT 耗时可单独测速，不会切换节点";
         bool free=!working&&!busy&&!editing&&!testing&&!locked&&p.Deadline==0;
         testBtn.IsEnabled=allBtn.IsEnabled=CanNode;
         changeBtn.IsEnabled=CanNode&&LeafReady&&g.Nodes.Count>1;
@@ -127,13 +136,16 @@ public partial class MonitorApp {
             var row=new Canvas{Width=645,Height=45};
             if(current)Box(row,0,1,642,42,8,"#193941");
             else Box(row,6,44,634,1,0,Line);
-            var txt=Label(row,12,12,220,Clean(n),13,current?Mint:Text,current);
+            var txt=Label(row,12,12,165,Clean(n),13,current?Mint:Text,current);
             txt.IsHitTestVisible=true;
-            txt.ToolTip=Clean(n)+"\n"+sc.FreshCount+" 次参与评分，24 小时内 "+sc.Data.Count+" 次记录"+(sc.Data.Count==0?"":"   ·   "+new DateTime(sc.Data.Last().At*TimeSpan.TicksPerSecond,DateTimeKind.Utc).ToLocalTime().ToString("MM-dd HH:mm"));
-            Label(row,239,12,63,sc.Value<0?"—":sc.Value.ToString(),13,sc.Value>=75?Mint:Dim,true);
-            Label(row,303,12,82,DelayText(sc),13,sc.Last<0?Amber:Text);
-            Label(row,398,12,65,sc.FreshCount==0?"—":sc.Success.ToString("0")+"%",13,Dim);
-            Label(row,477,12,77,sc.Jitter<0?"—":sc.Jitter+" ms",13,Dim);
+            txt.ToolTip=Clean(n)+"\n"+sc.FreshCount+" 次通用测试参与评分，24 小时内 "+sc.Data.Count+" 次记录"+(sc.Data.Count==0?"":"   ·   "+new DateTime(sc.Data.Last().At*TimeSpan.TicksPerSecond,DateTimeKind.Utc).ToLocalTime().ToString("MM-dd HH:mm"));
+            Label(row,185,12,46,sc.Value<0?"—":sc.Value.ToString(),13,sc.Value>=75?Mint:Dim,true);
+            var site=ActionButton(row,233,7,88,30,"",GptText(sc),GptTip(sc),()=>RunJob("gpt",captured),
+                current?"#244951":"#302F4B",sc.GptLast<0||sc.GptLast>=GptSpeed.Slow?Amber:current?Mint:Lilac,12);
+            site.IsEnabled=CanNode;
+            Label(row,338,12,76,DelayText(sc),13,sc.Last<0?Amber:Text);
+            Label(row,417,12,60,sc.FreshCount==0?"—":sc.Success.ToString("0")+"%",13,Dim);
+            Label(row,484,12,69,sc.Jitter<0?"—":sc.Jitter+" ms",13,Dim);
             if(current)Label(row,568,12,63,"使用中",13,Mint,true);
             else{
                 var b=ActionButton(row,554,7,79,30,"",sc.Cooling?"冷却中":"切换","验证并切换到 "+Clean(n),()=>AskProxy(captured),ButtonFill,sc.Cooling?Amber:Lilac,12);
@@ -184,11 +196,12 @@ void StoreModes(){
         panelDesc=Label(page,45,124,413,"",13,Dim);
         testBtn=ActionButton(page,471,99,98,37,"","快速测延迟","测当前和评分靠前的节点，最多四个",()=>RunJob("quick"),"#34425B",Text,13);
         changeBtn=ActionButton(page,578,99,99,37,"swap","换节点","验证备用节点并切换",()=>AskProxy(null),Mint,Dark,13,15);
-        Label(page,37,183,210,"节点",12,Grey,true);
-        Label(page,264,183,55,"评分",12,Grey,true);
-        Label(page,328,183,82,"最近延迟",12,Grey,true);
-        Label(page,423,183,65,"成功率",12,Grey,true);
-        Label(page,502,183,76,"抖动",12,Grey,true);
+        Label(page,37,183,161,"节点",12,Grey,true);
+        Label(page,210,183,44,"评分",12,Grey,true);
+        Label(page,258,183,88,"GPT 耗时",12,Lilac,true).TextAlignment=TextAlignment.Center;
+        Label(page,363,183,76,"通用延迟",12,Grey,true);
+        Label(page,442,183,60,"成功率",12,Grey,true);
+        Label(page,509,183,62,"抖动",12,Grey,true);
         Label(page,593,183,70,"操作",12,Grey,true);
         Box(page,25,211,670,1,0,Line);
         rows=new StackPanel{HorizontalAlignment=HorizontalAlignment.Left};
@@ -196,11 +209,11 @@ void StoreModes(){
         Skin(scroll);
         Box(page,25,502,670,1,0,Line);
         panelStatus=Label(page,26,517,458,"",13,Lilac,true);
-        Label(page,26,544,445,"仅近 1 小时参与评分，权重每 10 分钟减半，连续异常优先降分。",12,Dim);
-        Label(page,26,565,440,"快速和全部测速都只更新评分，点击「换节点」才会手动切换。",12,Grey);
+        Label(page,26,544,445,"ChatGPT 网站响应占 60%，通用表现占 40%。未测时沿用通用评分。",12,Dim);
+        Label(page,26,565,440,"仅近 1 小时参与评分。批量测速最多选 4 个节点访问 ChatGPT。",12,Grey);
         refreshBtn=ActionButton(page,487,532,86,36,"","刷新","仅读取本机状态",()=>{infoUntil=0;ReadLocal();},ButtonFill,Text,13);
         stopBtn=ActionButton(page,487,532,86,36,"","停止","取消本次检测",StopJobs,ButtonFill,Amber,13);
-        allBtn=ActionButton(page,582,532,112,36,"pulse","测全部","手动测试当前组的全部节点",()=>RunJob("all"),"#363359",Lilac,13,15);
+        allBtn=ActionButton(page,582,532,112,36,"pulse","测全部","通用测速覆盖全组，ChatGPT 只测当前及靠前节点，最多四个",()=>RunJob("all"),"#363359",Lilac,13,15);
         rendered=-1;RenderProxy();
         try{
             if(preview)ImageOf(page,snap==null?"guide":"nodes");
@@ -216,6 +229,8 @@ void StoreModes(){
             foreach(int x in new[]{ms+8,ms-9,ms+i*5,ms+2,ms,ms-1})rating.Add(x);
             if(i>3)rating.Add(-1);
             if(i>3)rating.Add(ms+3);
+            int website=new[]{316,259,418,761,523,0,2115,-1}[i];
+            if(website!=0)rating.AddGpt(website);
             i++;
         }
     }

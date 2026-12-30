@@ -106,7 +106,7 @@ public class NetSummary {
     public int Tests,Failed,Switches;public long At;
 }
 public class Reading { public long At;public int Ms;public bool Own; }
-public class Score {
+public partial class Score {
     public List<Reading> Data=new List<Reading>();
     public long Hold,LastPassive,LastProof;
     public double BestKbps;
@@ -117,7 +117,9 @@ public class Score {
         Data.RemoveAll(x=>x==null||x.At<now-HistorySeconds||x.At>now+60);
         // Stable ordering matters when a delayed passive reading arrives after a local test.
         if(Data.Count>1)Data=Data.OrderBy(x=>x.At).ToList();
-        if(Data.Count>40)Data.RemoveRange(0,Data.Count-40);
+        PurgeGpt(now);
+        int excess=Data.Count+GptData.Count-40;
+        if(excess>0)Data.RemoveRange(0,excess);
         if(LastProof<now-HalfLife||LastProof>now+60){LastProof=0;BestKbps=0;}
         if(LastPassive>now+60)LastPassive=0;
     }
@@ -157,7 +159,7 @@ public class Score {
             prev=r.Ms;prevWeight=w;
         }
         var m=new Measures{Value=-1,Jitter=-1};
-        if(total==0)return m;
+        if(total==0){m.Value=WithGpt(-1,now,0);return m;}
         if(good==0){m.Value=0;return m;}
         m.Success=100*good/total;
         if(pairs>0)m.Jitter=(int)Math.Round(diff/pairs);
@@ -170,7 +172,7 @@ public class Score {
         if(badTail>=2)quality=Math.Min(20,quality);
         else if(badTail==1)quality=Math.Min(55,quality);
         double confidence=Math.Pow(.5,Math.Max(0,now-latest)/1200.0);
-        m.Value=(int)Math.Round(35+(quality-35)*confidence);
+        m.Value=WithGpt((int)Math.Round(35+(quality-35)*confidence),now,badTail);
         return m;
     }
     [ScriptIgnore] public double Success {get{return Measure(Store.Now).Success;}}
@@ -197,9 +199,11 @@ public class Book {
             var s=kv.Value;
             if(s!=null){
                 int n=s.Data==null?-1:s.Data.Count;long oldProof=s.LastProof;
-                s.Purge();if(s.Data.Count!=n||oldProof!=s.LastProof)Dirty=true;
+                int count=s.GptData==null?-1:s.GptData.Count;long last=s.LastGptAttempt;
+                s.Purge();
+                if(s.Data.Count!=n||oldProof!=s.LastProof||s.GptData.Count!=count||last!=s.LastGptAttempt)Dirty=true;
             }
-            if(s==null||s.Data.Count==0&&s.LastProof==0&&!s.Cooling){Ratings.Remove(kv.Key);Dirty=true;}
+            if(s==null||s.Data.Count==0&&s.LastProof==0&&!s.Cooling&&!s.HasGpt){Ratings.Remove(kv.Key);Dirty=true;}
         }
         foreach(var kv in Networks.ToArray())if(kv.Value==null||kv.Value.At<Store.Now-604800){Networks.Remove(kv.Key);Dirty=true;}
         State.NodeMoves.RemoveAll(t=>t<=Store.Now-3600||t>Store.Now+60);
@@ -220,7 +224,7 @@ public class Book {
         Dirty=true;
     }
     static long Freshness(Score score){
-        return Math.Max(score.LastProof,score.Data.Count==0?0:score.Data.Max(x=>x.At));
+        return Math.Max(Math.Max(score.LastProof,score.LastGptAttempt),score.Data.Count==0?0:score.Data.Max(x=>x.At));
     }
     // Keep recent statistics first. Account for UTF-8, commas and braces before atomic replacement.
     internal bool SaveRatings(int limit){
@@ -230,7 +234,7 @@ public class Book {
             var text=new StringBuilder("{");
             int bytes=2;
             var drop=new List<string>();
-            foreach(var item in Ratings.Where(x=>x.Value.Data.Count>0||x.Value.Cooling||x.Value.LastProof>0)
+            foreach(var item in Ratings.Where(x=>x.Value.Data.Count>0||x.Value.Cooling||x.Value.LastProof>0||x.Value.HasGpt)
                     .OrderByDescending(x=>x.Value.Cooling).ThenByDescending(x=>Freshness(x.Value)).ThenBy(x=>x.Key,StringComparer.Ordinal)){
                 string record=codec.Serialize(item.Key)+":"+codec.Serialize(item.Value);
                 int cost=Encoding.UTF8.GetByteCount(record)+(bytes==2?0:1);

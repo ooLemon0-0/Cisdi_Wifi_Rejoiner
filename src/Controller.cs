@@ -60,7 +60,7 @@ public class Snapshot {
                 if(!ValidName(n)||!Leaf(Json.Text(node,"type"))||Json.Val(node,"all")!=null)continue;
                 g.Nodes.Add(n);
                 var last=Json.Array(node,"history").LastOrDefault() as J;
-                if(last==null)continue;
+                if(last==null||GptSpeed.IsSiteTest(node,last))continue;
                 DateTimeOffset t;
                 if(DateTimeOffset.TryParse(Json.Text(last,"time"),CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal,out t)){
                     long stamp=t.UtcDateTime.Ticks/TimeSpan.TicksPerSecond;
@@ -79,11 +79,12 @@ public class Snapshot {
 public class Flow {
     public int Count;
     public long Rx,Tx;
-    public bool Stalled;
+    public bool Stalled,GptActive;
 }
 public class Streams {
     Dictionary<string,long[]> prior=new Dictionary<string,long[]>();
-    public void Clear(){prior.Clear();}
+    bool observed;
+    public void Clear(){prior.Clear();observed=false;}
     public Flow Read(J raw,string node){
         var f=new Flow();var next=new Dictionary<string,long[]>();
         foreach(var obj in Json.Array(raw,"connections")){
@@ -92,11 +93,19 @@ public class Streams {
             string k=Json.Text(x,"id");if(k=="")continue;
             long v=Json.Number(x,"download"),u=Json.Number(x,"upload");
             next[k]=new[]{v,u};long[] old;
-            if(prior.TryGetValue(k,out old)){f.Rx+=Math.Max(0,v-old[0]);f.Tx+=Math.Max(0,u-old[1]);}
-            else if(prior.Count>0){f.Rx+=v;f.Tx+=u;}
+            long rx=0,tx=0;
+            bool known=prior.TryGetValue(k,out old);
+            if(known){rx=Math.Max(0,v-old[0]);tx=Math.Max(0,u-old[1]);}
+            else if(prior.Count>0){rx=Math.Max(0,v);tx=Math.Max(0,u);}
+            f.Rx+=rx;f.Tx+=tx;
+            // Activity only schedules a site timing. Bytes are not a measure of site speed.
+            if(observed&&!f.GptActive&&(known?rx>0||tx>0:v>0||u>0)){
+                var meta=Json.Child(x,"metadata");
+                f.GptActive=OpenAiTraffic.Matches(Json.Text(meta,"host"))||OpenAiTraffic.Matches(Json.Text(meta,"sniffHost"));
+            }
             f.Count++;
         }
-        prior=next;f.Stalled=f.Count>0&&f.Tx>=600&&f.Rx<64;
+        prior=next;observed=true;f.Stalled=f.Count>0&&f.Tx>=600&&f.Rx<64;
         return f;
     }
 }
@@ -205,9 +214,17 @@ public class Control:IControl {
     }
     public Task<J> Connections(CancellationToken ct){return Call("connections",null,2500,ct);}
     public async Task<int> Delay(string name,string url,int timeout,CancellationToken ct){
-        var result=await Call("proxies/"+Safe(name)+"/delay?timeout="+timeout+"&url="+Uri.EscapeDataString(url)+"&expected=204",null,timeout+2500,ct).ConfigureAwait(false);
+        bool site=url==GptSpeed.Url;
+        string path="proxies/"+Safe(name);
+        var started=DateTimeOffset.UtcNow;
+        var result=await Call(path+"/delay?timeout="+timeout+"&url="+Uri.EscapeDataString(url)+"&expected="+(site?"200":"204"),null,timeout+2500,ct).ConfigureAwait(false);
         if(!result.ContainsKey("delay"))throw new Offline("接口未返回延迟");
-        int ms=(int)Json.Number(result,"delay");return ms>0&&ms<65535?ms:-1;
+        int ms=(int)Json.Number(result,"delay");
+        if(!site)return ms>0&&ms<65535?ms:-1;
+        if(ms==-1)return -1;
+        if(ms<=0||ms>=65535)return 0;
+        var node=await Call(path,null,2500,ct).ConfigureAwait(false);
+        return GptSpeed.Verified(node,ms,started);
     }
     public Task Pick(string group,string name,CancellationToken ct){
         Safe(name);return Call("proxies/"+Safe(group),Store.Codec().Serialize(new {name=name}),3500,ct);

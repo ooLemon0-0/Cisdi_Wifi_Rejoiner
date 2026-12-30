@@ -13,7 +13,7 @@ public partial class MonitorApp {
     readonly Streams flows=new Streams();
     Optimizer smart;
     Snapshot snap;
-    CancellationTokenSource job;
+    CancellationTokenSource job,siteSample;
     readonly OpenAiTraffic ai=new OpenAiTraffic();
     bool working,reading,autoJob,readingTraffic,trafficIdle;
     int generation,revision;
@@ -73,6 +73,7 @@ public partial class MonitorApp {
     }
     void StopJobs(){
         generation++;
+        if(siteSample!=null)siteSample.Cancel();
         if(job!=null&&!smart.Committing)job.Cancel();
         clues.Clear();flows.Clear();proxyAlarm=0;flowTime=0;
         quietUntil=Math.Max(quietUntil,Clock.Now+15);
@@ -122,6 +123,19 @@ public partial class MonitorApp {
     }
     // One loopback snapshot serves both the 1 s graph and the slower node checks.
     // The graph never supplies values to Wi-Fi or proxy decisions.
+    // A background measurement never enters the switch/diagnostic job or resets the Wi-Fi timers.
+    async void SampleGpt(string key,string node,int token){
+        if(siteSample!=null||testing||p.Deadline>0||p.ArmedUntil>Clock.Now||!book.Get(node).GptDue(false))return;
+        siteSample=new CancellationTokenSource();
+        try{
+            Func<bool> valid=()=>generation==token&&!ended&&LeafReady&&snap.Key==key&&snap.Current==node&&
+                !trafficIdle&&!paused&&!locked&&!working&&!busy&&!editing&&opt.Auto&&!opt.Locked;
+            await smart.MeasureGpt(snap.Group,new[]{node},1,false,siteSample.Token,valid);
+            if(valid()){revision++;RenderProxy();}
+        }catch(OperationCanceledException){}
+        catch(Exception){ /* Optional timing must not invalidate controller or network health. */ }
+        finally{siteSample.Dispose();siteSample=null;}
+    }
     async void ReadConnections(bool display,bool inspectNode){
         if(readingTraffic||preview||ended||!opt.Enabled||snap==null)return;
         readingTraffic=true;int token=generation;string key=snap.Key,node=snap.Current;
@@ -144,6 +158,10 @@ public partial class MonitorApp {
                 var sc=book.Get(node);double kb=f.Rx*.008/(now-flowTime);
                 if(sc.ObserveTransfer(kb,Store.Now))book.Dirty=true;
                 if(clues.Proxy(f)||Evidence.SlowHistory(sc,f))proxyAlarm=now+7;
+                if(f.GptActive){
+                    smart.ObserveGptUse();
+                    if(now>=proxyAlarm&&now>=quietUntil)SampleGpt(key,node,token);
+                }
             }
             flowTime=now;flowAt=now+5;
         }catch(Exception e){
@@ -188,6 +206,7 @@ public partial class MonitorApp {
         if(ended||preview||busy||working||editing||locked||!last.Ready||smart.Committing)return;
         if(!automatic&&(testing||p.Deadline>0||snap==null||snap.Group==null||!opt.Enabled))return;
         if(automatic&&paused)return;
+        if(siteSample!=null)siteSample.Cancel();
         var start=snap;var link=last;
         int token=++generation;
         working=true;autoJob=automatic;job=new CancellationTokenSource();var ct=job.Token;
@@ -214,11 +233,22 @@ public partial class MonitorApp {
                 !fresh.Group.Nodes.SequenceEqual(start.Group.Nodes)){
                 Note("策略组或选择已变化，操作取消");return;
             }
-            if(scan){
+            if(kind=="gpt"){
+                if(!fresh.Group.Nodes.Contains(choice)){Note("该节点已不在当前策略组");return;}
+                progress="测量 ChatGPT 响应时间";RenderProxy();
+                int tried=await smart.MeasureGpt(fresh.Group,new[]{choice},1,true,ct);
+                var result=book.Get(choice);
+                Note(tried==0?"一分钟内已测试，保留上次结果":
+                    result.GptData.Count==0||result.LastGptAttempt>result.GptData.Last().At?"未获得有效的 ChatGPT 响应时间，评分不变":
+                    "ChatGPT · "+Clean(choice)+"  "+GptText(result),35);
+            }else if(scan){
                 var g=fresh.Group;
                 var nodes=all?g.Nodes.ToArray():new[]{g.Now}.Concat(smart.Rank(g)).Where(x=>g.Nodes.Contains(x)).Distinct().Take(4).ToArray();
                 int ok=await smart.Scan(g,nodes,ct);
-                Note("已测 "+nodes.Length+" 个节点，"+ok+" 个可用，当前选择未变",45);
+                progress="测量 ChatGPT 响应时间";RenderProxy();
+                var top=new[]{g.Now}.Concat(smart.Rank(g)).Where(n=>nodes.Contains(n)&&book.Get(n).Last>0).Distinct().Take(4);
+                int count=await smart.MeasureGpt(g,top,4,true,ct);
+                Note("通用测速 "+ok+" / "+nodes.Length+" 可用，ChatGPT 新测 "+count+" 个，未切换",45);
                 Record("手动测速 · 可用 "+ok+" / "+nodes.Length);
             }else{
                 string result=await smart.Optimize(fresh,automatic,choice,ct);

@@ -37,7 +37,7 @@ class TestTransport:HttpMessageHandler {
 class Fake:IControl {
     public string Current="N0",Next="",Profile="p",Mode="rule";
     public bool Ignore,FailPut,RollbackRace,FailRollback;
-    public int Calls,Reads,Max,Pending;
+    public int Calls,Reads,Max,Pending,GptCalls;
     public List<string> Picks=new List<string>();
     public Func<string,string,int> Answer=(name,url)=>name=="N0"?-1:120;
     public Snapshot Get(){
@@ -51,7 +51,8 @@ class Fake:IControl {
     }
     public Task<J> Connections(CancellationToken ct){return Task.FromResult(new J());}
     public async Task<int> Delay(string name,string url,int timeout,CancellationToken ct){
-        Calls++;int live=Interlocked.Increment(ref Pending);Max=Math.Max(Max,live);
+        Calls++;if(url==GptSpeed.Url)GptCalls++;
+        int live=Interlocked.Increment(ref Pending);Max=Math.Max(Max,live);
         try{if(Slow)await Task.Delay(30,ct);ct.ThrowIfCancellationRequested();return Answer(name,url);}
         finally{Interlocked.Decrement(ref Pending);}
     }
@@ -174,10 +175,12 @@ public class Scenarios {
         Store.Init();
         var b=new Book{Scope="sample-network"};
         b.Ratings.Clear();b.Get("test-secret-node").Add(89);b.Get("test-secret-node").Add(-1);
+        b.Get("timing-only").AddGpt(392);b.Get("unavailable").AddGpt(0);
         b.State.ManualUntil=Store.Now+45;
         b.Net(Policy.A,new Health{X=0},false);b.Flush(true);
         b.Get("test-secret-node").Add(99);b.Dirty=true;b.Flush(true);
         var copy=new Book{Scope=b.Scope};
+        ok("GPT site-only timing and cooldown survive disk reload",copy.Get("timing-only").GptLast==392&&!copy.Get("unavailable").GptDue(false));
         ok("atomic statistics round trip",copy.Get("test-secret-node").Last==99&&copy.State.ManualUntil==b.State.ManualUntil&&!Store.Error);
         ok("isolated storage, no plaintext names",Store.Root.EndsWith(@"work\persistence-test",StringComparison.OrdinalIgnoreCase)&&!File.ReadAllText(Store.FileAt(@"data\nodes.json")).Contains("test-secret-node"));
         Store.Demo=true;
