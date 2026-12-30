@@ -16,7 +16,7 @@ class PlanTests {
         ok("quota refuses duplicate and overflowing counters",UsageInfo.Header("upload=1;upload=2;download=1;total=10",now)==null&&UsageInfo.Header("upload=9223372036854775807;download=1;total=10",now)==null);
         ok("quota rejects insecure, changed and non-default endpoints",!QuotaSource.Approved(new Uri("http://example.org/"))&&!QuotaSource.Approved(new Uri("https://user:pass@example.org"))&&!QuotaSource.Approved(new Uri("https://example.org:5555"))&&!QuotaSource.Approved(new Uri("https://example.org")));
         var cache=new QuotaCache{Attempt=now,Failed=true};
-        ok("standard mode keeps 6h cooldown on failure and clock rollback",!cache.Due(now+21599)&&!cache.Due(now-3600)&&cache.Due(now+21600));
+        ok("legacy failed attempt and clock rollback are respected",!cache.Due(now+21599)&&!cache.Due(now-3600)&&cache.Due(now+21600));
         cache.Adopt(q);
         ok("old local bill cannot overwrite fresh provider report",!cache.Adopt(Plan(70,now-1000))&&cache.Usage==q);
         var reboot=Store.Codec().Deserialize<QuotaCache>(Store.Codec().Serialize(cache));
@@ -44,8 +44,98 @@ class PlanTests {
         ok("consolidated alerts when multiple thresholds crossed",combined.Advance("b",Plan(149,now,now+300),now).Contains("余量及到期"));
         var previous=Store.Codec().Deserialize<Options>("{\"Enabled\":true,\"Locked\":true}");
         ok("upgrade keeps options and enables approved quota checks",previous.Locked&&previous.QuotaAlerts&&previous.QuotaOnline);
+        CheckRefresh(ok);
         CheckHandoff(ok);
         Disk(ok);
+    }
+    static void CheckRefresh(Action<string,bool> ok){
+        long now=UsageInfo.Now;
+        var q=new QuotaCache{Attempt=now-120,Usage=Plan(151,now-120)};
+        ok("over quota can refresh ahead of auto schedule",q.ShouldFetch(PlanQuery.Manual,now)&&!q.ShouldFetch(PlanQuery.Automatic,now));
+        ok("local never queries even after deadline",!q.ShouldFetch(PlanQuery.Local,now+86400));
+        ok("one minute manual cooldown includes automatic requests",q.ManualWait(now-61)==1&&q.ManualWait(now-60)==0);
+        ok("no early manual query after a backwards clock change",!q.ShouldFetch(PlanQuery.Manual,now-121));
+        q=new QuotaCache();
+        q.Adopt(Plan(151,now-50000));q.Adopt(Plan(152,now-42800));
+        ok("two hours of zero balance moves to hourly checks",q.Cadence(now)==3600&&q.EmptySince==now-50000);
+        q=Store.Codec().Deserialize<QuotaCache>(Store.Codec().Serialize(q));q.Adopt(Plan(155,now-30));
+        ok("persistent zero balance slows after 12 hours and survives restart",q.Cadence(now)==7200);
+        q.Adopt(Plan(0,now));
+        ok("reset ends exhausted schedule and forgets old rate",q.Cadence(now)==21600&&q.EmptySince==0&&q.Trend.Count==0);
+        var alerts=new QuotaReminder();
+        alerts.Advance("demo",Plan(150,now-120),now);
+        ok("small top-up rearms depletion without duplicate prior warnings",
+            alerts.Advance("demo",Plan(148,now-60),now)==""&&alerts.Advance("demo",Plan(150,now),now).Contains("用完"));
+        q.Failed=true;
+        for(int i=0;i<5;i++){q.Failures=i+1;ok("failure backoff level "+(i+1),q.Cadence(now)==new[]{1800,3600,7200,21600,21600}[i]);}
+        using(var response=new System.Net.Http.HttpResponseMessage((System.Net.HttpStatusCode)429)){
+            ok("limit without Retry-After still has a safety window",QuotaSource.ServerWait(response,now)==now+900);
+            response.Headers.RetryAfter=new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromHours(2));
+            ok("provider relative Retry-After",QuotaSource.ServerWait(response,now)==now+7200);
+            response.Headers.RetryAfter=new System.Net.Http.Headers.RetryConditionHeaderValue(DateTimeOffset.FromUnixTimeSeconds(now+300));
+            ok("provider absolute Retry-After",QuotaSource.ServerWait(response,now)==now+300);
+        }
+        string oldRoot=Store.Root;bool demo=Store.Demo;var cfg=DeviceConfig.Current;
+        const string path=@"data\quota.json";
+        try{
+            Store.Root=Store.FileAt(@"work\refresh-test");Store.Demo=false;Store.Init();
+            DeviceConfig.Current=new DeviceConfig{ApprovedHost=Store.Id("example.org"),ApprovedProfile="P",ApprovedDevice=DeviceConfig.LocalId};
+            var baseline=new QuotaCache{Key="P",Usage=Plan(150,now-120),Attempt=now-120};
+            ok("isolated quota fixture",Store.Save(path,baseline));
+            int calls=0,urls=0;
+            string address="https://example.org/private-fixture",selected="P";
+            bool freshLocal=false;
+            QuotaSource.ReadProfile local=delegate(bool include,out string key,out string url,out string profile){
+                if(include)urls++;
+                key=selected;url=include?address:"";profile="fixture";
+                return Plan(149,freshLocal?UsageInfo.Now:now-900);
+            };
+            bool reserved=false,fail=false;
+            QuotaSource.RequestUsage fetch=delegate(Uri uri,out string issue,out long after){
+                calls++;
+                var disk=Store.Load<QuotaCache>(path);
+                reserved=disk.Attempt>=now&&disk.Failed&&disk.Usage!=null;
+                if(fail){issue="服务商限流";after=now+3600;return null;}
+                var live=Plan(3,UsageInfo.Now);live.Remote=true;
+                issue="";after=0;return live;
+            };
+            var read=QuotaSource.CheckUsing(PlanQuery.Local,true,4,"P",local,fetch);
+            ok("local reload cannot read subscription URL or replace a fresher bill",calls==0&&urls==0&&read.Cache.Usage.Left==0);
+            read=QuotaSource.CheckUsing(PlanQuery.Automatic,true,4,"P",local,fetch);
+            ok("automatic query does not bypass cadence",calls==0&&urls==0);
+            read=QuotaSource.CheckUsing(PlanQuery.Manual,false,0,"P",local,fetch);
+            ok("offline refresh keeps cached data and shows an error",calls==0&&urls==0&&read.Status!=""&&read.Cache.Usage.Left==0);
+            DeviceConfig.Current.ApprovedDevice="another-device";
+            read=QuotaSource.CheckUsing(PlanQuery.Manual,true,0,"P",local,fetch);
+            ok("manual cannot bypass device permission",calls==0&&urls==0&&read.Status!="");
+            DeviceConfig.Current.ApprovedDevice=DeviceConfig.LocalId;
+            address="https://example.net/changed";
+            read=QuotaSource.CheckUsing(PlanQuery.Manual,true,0,"P",local,fetch);
+            ok("manual cannot bypass host permission",calls==0&&read.Status==QuotaSource.Reauthorize);
+            address="https://example.org/private-fixture";selected="Q";
+            read=QuotaSource.CheckUsing(PlanQuery.Manual,true,0,"P",local,fetch);
+            ok("manual cannot bypass profile binding",calls==0&&read.Status==QuotaSource.Reauthorize);
+            selected="P";freshLocal=true;Store.Save(path,baseline);
+            read=QuotaSource.CheckUsing(PlanQuery.Manual,true,0,"P",local,fetch);
+            ok("manual refresh reserves first, obtains new provider balance once",reserved&&calls==1&&read.UpdatedOnline&&
+                read.Cache.Usage.Remote&&read.Cache.Usage.Left==147*UsageInfo.G&&read.Cache.Failures==0&&read.Cache.Trend.Count==0);
+            freshLocal=false;
+            var saved=Store.Load<QuotaCache>(path);
+            ok("manual provider report wins over a fresh local cache",saved.Usage.Remote&&saved.Usage.Used==3*UsageInfo.G);
+            ok("provider result persisted without subscription address",saved.Usage.Left==147*UsageInfo.G&&
+                !File.ReadAllText(Store.FileAt(path)).Contains("private-fixture"));
+            read=QuotaSource.CheckUsing(PlanQuery.Manual,true,0,"P",local,fetch);
+            ok("double click cannot send again",calls==1&&!read.UpdatedOnline&&read.Cache.ManualWait(UsageInfo.Now)>0);
+            read=QuotaSource.CheckUsing(PlanQuery.Automatic,true,4,"P",local,fetch);
+            ok("no automatic request immediately after manual success",calls==1&&read.Cache.Next(now)==saved.Usage.Updated+21600);
+            saved.Attempt=now-180;Store.Save(path,saved);fail=true;
+            read=QuotaSource.CheckUsing(PlanQuery.Manual,true,0,"P",local,fetch);
+            ok("provider error leaves latest good balance intact",calls==2&&read.Cache.Failed&&read.Status=="服务商限流"&&
+                read.Cache.Usage.Left==147*UsageInfo.G&&read.Cache.Failures==1);
+            saved=Store.Load<QuotaCache>(path);
+            ok("rate limit blocks both modes across restarts",!saved.ShouldFetch(PlanQuery.Manual,now+3599)&&
+                !saved.ShouldFetch(PlanQuery.Automatic,now+3599)&&saved.ShouldFetch(PlanQuery.Manual,now+3600));
+        }finally{Store.Root=oldRoot;Store.Demo=demo;DeviceConfig.Current=cfg;}
     }
     static void CheckHandoff(Action<string,bool> ok){
         string name=Handoff.Channel+"_test_"+Guid.NewGuid().ToString("N");

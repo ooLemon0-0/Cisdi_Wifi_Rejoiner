@@ -19,7 +19,7 @@ public partial class MonitorApp {
     void ReleaseBadge(){
         if(versionButton==null)return;
         bool newer=releases.Available();
-        string text=newer?"有新版":"v"+Releases.Installed.ToString(2);
+        string text=newer?"有新版":"v"+Releases.Installed.ToString(3);
         Content(versionButton,"",text,newer?Mint:Dim,12);
         versionButton.ToolTip="设备与更新  ·  v"+Releases.Installed+(newer?"  →  "+releases.Latest:"");
     }

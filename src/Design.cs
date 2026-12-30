@@ -41,6 +41,7 @@ public partial class MonitorApp {
         {"minus","M5,12 H19"},{"close","M5,5 L19,19 M19,5 L5,19"},
         {"pause","M8,5 V19 M16,5 V19"},{"play","M6,4 L19,12 L6,20 Z"},
         {"swap","M3,8 H20 L15,3 M21,16 H4 L9,21"},
+        {"refresh","M20,9 A8.5,8.5 0 1 0 20,15 M20,3 V9 H14"},
         {"history","M3,11 A9,9 0 1 1 5,18 M3,4 V11 H9 M12,7 V12 L16,14"},
         {"down","M12,3 V20 M5,13 L12,20 L19,13"},{"up","M12,21 V4 M5,11 L12,4 L19,11"},
         {"pin","M6,3 H18 M8,3 L7,11 L4,14 V15 H20 V14 L17,11 L16,3 M12,15 V22"},

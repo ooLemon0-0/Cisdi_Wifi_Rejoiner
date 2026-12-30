@@ -51,9 +51,9 @@ public partial class MonitorApp {
             var cached=Store.Load<QuotaCache>(@"data\quota.json");
             lines.Add("Local subscription = "+(local!=null)+" | Preserved cache = "+(cached.Key==key&&cached.Usage!=null)
                 +" | Authorized profile = "+(DeviceConfig.Bound&&key==DeviceConfig.Current.ApprovedProfile));
-            bool adaptive=DeviceConfig.Current.AdaptiveQuota;
-            lines.Add("Meter profile matches = "+(controllerProfile==billed)+" | Adaptive mode = "+adaptive+
-                " | Bill-based interval (min) = "+cached.Cadence(UsageInfo.Now,adaptive)/60);
+            bool online=DeviceConfig.Bound&&Store.Load<Options>(@"config\settings.json").QuotaOnline;
+            lines.Add("Meter profile matches = "+(controllerProfile==billed)+" | Smart online sync = "+online+
+                " | Bill-based interval (min) = "+cached.Cadence(UsageInfo.Now)/60);
         }catch{lines.Add("Local subscription unavailable");}
         Directory.CreateDirectory(Store.FileAt("work"));
         File.WriteAllLines(Store.FileAt(@"work\status.txt"),lines,System.Text.Encoding.UTF8);
@@ -129,7 +129,7 @@ public partial class MonitorApp {
             var raw=await Task.Run(()=>api.Connections(CancellationToken.None));
             if(token!=generation||ended||!opt.Enabled||!last.Ready||snap==null||locked||busy||trafficIdle)return;
             double now=Clock.Now;
-            if((opt.QuotaAlerts||DeviceConfig.Current.AdaptiveQuota)&&!planBusy&&snap.Key==key){
+            if((opt.QuotaAlerts||SyncAllowed)&&!planBusy&&snap.Key==key){
                 try{quotaMeter.Read(raw,DateTimeOffset.UtcNow,snap,plan.Profile,Usage);}
                 catch{quotaMeter.Clear();}
             }

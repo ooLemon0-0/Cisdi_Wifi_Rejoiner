@@ -19,42 +19,43 @@ public partial class MonitorApp {
     Window planDialog;
     TextBlock amountLeft,usedLabel,planDate,sourceLabel,readStatus,planAlertRules,logLabel,nodeSizeLabel;
     Border planProgress;
-    Button syncToggle,alertToggle,localRefresh,cadenceToggle;
+    Button syncToggle,alertToggle,localRefresh,onlineRefresh;
+    PlanQuery planQuery;
+    long refreshWait;
     TextBlock paceLabel,cadenceLabel;
     readonly QuotaMeter quotaMeter=new QuotaMeter();
     int previousRisk;
-    bool Adaptive{get{return DeviceConfig.Current.AdaptiveQuota;}}
     Forecast Project(long now){return plan.Cache.Estimate(now,quotaMeter.Rate(now,plan.Profile,Usage));}
     static string IntervalLabel(int seconds){return seconds<3600?seconds/60+" 分钟":seconds/3600+" 小时";}
-    void ToggleCadence(){
-        if(planBusy||preview||!SyncAllowed)return;
-        var cfg=DeviceConfig.Current;
-        if(!Adaptive&&MessageBox.Show(planDialog,"正常每 6 小时查询一次。余量不足或预计一天内用完时，按风险缩短至 2 小时、1 小时或 30 分钟。\n\n允许提高当前订阅的查询频率吗？",
-            "启用智能同步",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
-        cfg.AdaptiveQuota=!cfg.AdaptiveQuota;
-        if(!DeviceConfig.Save()){cfg.AdaptiveQuota=!cfg.AdaptiveQuota;MessageBox.Show(planDialog,"无法保存同步设置。","套餐同步");}
-        ResetPlanRead();
-    }
     UsageInfo Usage{get{return plan.Cache.Usage;}}
-    bool SyncAllowed{get{return preview?Adaptive:opt.QuotaOnline&&DeviceConfig.Bound;}}
-    void ToggleSubscription(){
+    bool SyncAllowed{get{return preview||opt.QuotaOnline&&DeviceConfig.Bound;}}
+    void ToggleSubscription(){ChangeSubscription(!SyncAllowed);}
+    void ChangeSubscription(bool enable){
         if(planBusy||preview||!Store.Persistent)return;
         var cfg=DeviceConfig.Current;
-        if(SyncAllowed){
-            opt.QuotaOnline=false;cfg.AdaptiveQuota=false;
+        if(!enable){
+            opt.QuotaOnline=false;
             cfg.ApprovedHost=cfg.ApprovedProfile=cfg.ApprovedDevice="";
         }else{
             try{
                 string key;
                 string domain=QuotaSource.Binding(out key);
-                if(MessageBox.Show(planDialog,"允许使用 FlClash 已保存的订阅地址查询用量吗？\n\n"+domain+
-                    "\n\n平时每 6 小时一次，余量不足或消耗较快时最短 30 分钟一次。只读取响应头，订阅或域名变更后需重新授权。","确认用量查询",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
+                if(MessageBox.Show(planDialog,"允许使用 FlClash 已保存的订阅地址刷新用量并开启智能同步吗？\n\n"+domain+
+                    "\n\n根据余量和消耗速度，每 30 分钟到 6 小时自动查询一次。手动刷新可提前查询。只读取用量响应头，订阅或域名变更后需重新授权。","确认用量查询",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
                 cfg.ApprovedHost=Store.Id(domain);cfg.ApprovedProfile=key;cfg.ApprovedDevice=DeviceConfig.LocalId;
-                opt.QuotaOnline=true;cfg.AdaptiveQuota=true;
+                opt.QuotaOnline=true;
             }catch(Exception e){MessageBox.Show(planDialog,e is Offline?e.Message:"无法读取当前订阅，请检查 FlClash。","用量查询");return;}
         }
         if(!DeviceConfig.Save()){opt.QuotaOnline=false;MessageBox.Show(planDialog,"授权状态保存失败，请检查数据目录。","用量查询");}
-        SaveConfig();ResetPlanRead();
+        SaveConfig();plan.Status="";ResetPlanRead();
+    }
+    void RefreshOnline(){
+        if(planBusy||ended||preview||!opt.Enabled||!Store.Persistent||plan.Cache.ManualWait(UsageInfo.Now)>0)return;
+        if(!SyncAllowed||plan.Status==QuotaSource.Reauthorize){
+            ChangeSubscription(true);
+            if(!SyncAllowed||plan.Status==QuotaSource.Reauthorize)return;
+        }
+        ReadPlan(PlanQuery.Manual);
     }
     void InitPlan(){
         reminders=Store.Load<QuotaReminder>(ReminderPath);
@@ -88,18 +89,19 @@ public partial class MonitorApp {
     void PlanTick(){
         if(ended||preview)return;
         long now=UsageInfo.Now;
+        if(planDialog!=null&&refreshWait>0&&!planBusy)RenderRefresh(now);
         if(now>=paintPlan){
             paintPlan=now+15;
             var estimate=Project(now);
             int risk=estimate==null?0:estimate.Risk;
             if(risk>previousRisk){
                 alertAt=0;
-                if(Adaptive&&SyncAllowed)nextPlan=Math.Min(nextPlan,plan.Cache.Next(now,true,risk));
+                if(SyncAllowed)nextPlan=Math.Min(nextPlan,plan.Cache.Next(now,risk));
             }
             previousRisk=risk;
             RenderPlan();
         }
-        if(opt.Enabled&&now>=nextPlan&&!planBusy)ReadPlan(true);
+        if(opt.Enabled&&now>=nextPlan&&!planBusy)ReadPlan(PlanQuery.Automatic);
         if(planBusy||!opt.Enabled||!opt.QuotaAlerts||Usage==null||now<alertAt||busy||locked||noticeWindow!=null)return;
         alertAt=now+15;
         if(!Native.Active())return;
@@ -112,18 +114,24 @@ public partial class MonitorApp {
             ShowPlanReminder(Usage,title,false,prediction);
         }
     }
-    async void ReadPlan(bool scheduled){
+    async void ReadPlan(PlanQuery query){
         if(planBusy||ended||preview||!opt.Enabled)return;
-        bool online=scheduled&&SyncAllowed,adaptive=Adaptive;
+        bool online=query!=PlanQuery.Local&&SyncAllowed;
         var estimate=Project(UsageInfo.Now);
         int risk=estimate==null?0:estimate.Risk;
         string key=plan.Cache.Key;
-        planBusy=true;RenderPlan();
+        planQuery=query;planBusy=true;RenderPlan();
         try{
-            var result=await Task.Run(()=>QuotaSource.Check(online&&NetworkInterface.GetIsNetworkAvailable(),adaptive,risk,key));
+            var result=await Task.Run(()=>QuotaSource.Check(query,online&&NetworkInterface.GetIsNetworkAvailable(),risk,key));
             if(!ended&&opt.Enabled){
                 if(result.Cache.Key!=key||result.Profile!=plan.Profile||result.Cache.Usage==null||Usage==null||
                     result.Cache.Usage.Updated!=Usage.Updated)quotaMeter.Clear();
+                if(result.Status==""){
+                    if(query==PlanQuery.Manual&&result.UpdatedOnline)
+                        result.Status=result.Cache.Usage.Left==0?"已刷新，余量仍为 0 G":
+                            Usage!=null&&Usage.Left==0&&result.Cache.Key==key?"流量已恢复":"已刷新服务商用量";
+                    if(query==PlanQuery.Local)result.Status="已重读本地记录";
+                }
                 plan=result;
             }
         }catch{plan.Status="暂时无法读取套餐记录";}
@@ -131,7 +139,7 @@ public partial class MonitorApp {
             planBusy=false;
             long now=UsageInfo.Now;
             var pace=Project(now);
-            long due=plan.Cache.Next(now,Adaptive,pace==null?0:pace.Risk);
+            long due=plan.Cache.Next(now,pace==null?0:pace.Risk);
             nextPlan=now+300;
             if(SyncAllowed&&due>now)nextPlan=Math.Min(nextPlan,due);
             alertAt=0;
@@ -147,6 +155,20 @@ public partial class MonitorApp {
         if(u==null)return "暂无服务商用量数据";
         return (u.Remote?DeviceConfig.PlanName:"FlClash 缓存")+"  ·  "+UsageInfo.Date(u.Updated)+(u.Stale(UsageInfo.Now)?"  ·  待更新":"");
     }
+    void RenderRefresh(long now){
+        bool authorize=!SyncAllowed||plan.Status==QuotaSource.Reauthorize;
+        refreshWait=plan.Cache.ManualWait(now);
+        string text=planBusy?(planQuery==PlanQuery.Manual?"刷新中…":"读取中…"):
+            refreshWait>3600?"稍后刷新":refreshWait>60?(long)Math.Ceiling(refreshWait/60.0)+" 分钟后刷新":
+            refreshWait>0?"刷新 ("+refreshWait+"s)":authorize?"授权并刷新":"立即刷新";
+        string hint=!opt.Enabled?"请先在节点管理中开启联动":!Store.Persistent?"临时模式下无法在线查询":
+            refreshWait>0?(plan.Cache.RetryAfter>now?"服务商要求等待至 "+UsageInfo.Date(plan.Cache.RetryAfter):"两次在线查询至少间隔 60 秒"):
+            authorize?"确认服务商域名后开启智能同步并刷新":"直接向已授权的服务商查询最新余量，不修改 FlClash 配置";
+        Content(onlineRefresh,"refresh",text,Dark,13,15);
+        onlineRefresh.IsEnabled=Store.Persistent&&opt.Enabled&&!planBusy&&refreshWait==0;
+        onlineRefresh.ToolTip=hint;
+        AutomationPropertiesSet(onlineRefresh,text+"，"+hint);
+    }
     void RenderPlan(){
         if(planButtons[1]==null)return;
         long now=UsageInfo.Now;
@@ -156,11 +178,12 @@ public partial class MonitorApp {
         int risk=prediction==null?0:prediction.Risk;
         var color=risk>=3?Coral:risk>0&&QuotaColor(u)==Mint?Amber:QuotaColor(u);
         string shortText=u==null?(planBusy?"读取中":"暂无用量"):
-            u.ExpiryLevel(now)==4?"套餐已到期":(stale?"上次余 ":"剩余 ")+UsageInfo.Amount(u.Left);
+            u.ExpiryLevel(now)==4?"套餐已到期":u.Left==0&&!stale?"流量已用尽":(stale?"上次余 ":"剩余 ")+UsageInfo.Amount(u.Left);
         if(!opt.Enabled)shortText="联动已关";
         string tip=DeviceConfig.PlanName+"  ·  套餐与存储\n"+(u==null?plan.Status:
             "已用 "+UsageInfo.Amount(u.Used)+" / "+UsageInfo.Amount(u.Total)+"    "+u.TimeLeft(now)+"\n"+SourceText(u));
         if(prediction!=null)tip+="\n"+prediction.Describe();
+        if(opt.Enabled)tip+="\n点击查看套餐详情或立即刷新用量";
         for(int i=0;i<2;i++){
             planFills[i].Width=(i==0?56:79)*Fraction(u);
             planFills[i].Background=C(color);
@@ -176,24 +199,31 @@ public partial class MonitorApp {
         planDate.Text=u==null||u.Expires==0?"订阅未提供到期时间":"到期  "+UsageInfo.Date(u.Expires)+"     ·     "+u.TimeLeft(now);
         sourceLabel.Text=SourceText(u);
         sourceLabel.Foreground=C(stale?Amber:Dim);
-        int cadence=plan.Cache.Cadence(now,Adaptive,risk);
-        long due=plan.Cache.Next(now,Adaptive,risk);
+        int cadence=plan.Cache.Cadence(now,risk);
+        long due=plan.Cache.Next(now,risk);
         string interval=IntervalLabel(cadence);
-        paceLabel.Text=prediction!=null?prediction.Describe():u==null?"暂无可用的套餐记录":u.Left==0?"流量已用完，请确认续费或流量重置时间":
+        paceLabel.Text=prediction!=null?prediction.Describe():u==null?"暂无可用的套餐记录":u.Left==0?"流量已用尽，续费或额度重置后可手动刷新":
             u.ExpiryLevel(now)==4?"套餐已到期，请确认续费情况":stale?"记录已过期，暂不估算可用时间":"等待两次可比的用量记录或持续的代理流量";
-        paceLabel.Foreground=C(risk>=3?Coral:risk>0?Amber:Dim);
+        paceLabel.Foreground=C(risk>=3||u!=null&&u.Left==0?Coral:risk>0?Amber:Dim);
         paceLabel.ToolTip="服务商余量以最近记录为准。预测依据近两次用量变化、匹配订阅的本机代理速度，取较早的耗尽时间。";
         paceLabel.IsHitTestVisible=true;
-        cadenceLabel.Text=!SyncAllowed?"仅使用本地缓存":(Adaptive?"智能同步":"固定同步")+"  ·  当前间隔 "+interval+(plan.Cache.Failed?"  ·  失败后退避":"");
-        readStatus.Text=!opt.Enabled?"联动已关，已停止读取和同步":planBusy?"正在核对套餐记录…":
-            !SyncAllowed?(String.IsNullOrEmpty(plan.Status)?"在 FlClash 更新订阅后可重读本地用量":plan.Status):
-            (String.IsNullOrEmpty(plan.Status)?"":plan.Status+"  ·  ")+(due>now&&due<=253402214400L?"下次查询不早于 "+UsageInfo.Date(due).Substring(5):"联网后自动查询");
-        readStatus.Foreground=C(plan.Cache.Failed||stale?Amber:Dim);
+        cadenceLabel.Text=!opt.Enabled?"套餐同步已暂停":!SyncAllowed?"仅使用本地缓存":
+            "智能同步  ·  "+(plan.Cache.Failed?"查询失败，已降低频率":"每 "+interval+" 复查一次");
+        string next=due>now&&due<=253402214400L?"下次自动查询 "+UsageInfo.Date(due).Substring(5):"联网后自动查询";
+        string status=plan.Status??"";
+        bool issue=(plan.Cache.Failed||!plan.Connected||status==QuotaSource.Reauthorize||
+            planQuery==PlanQuery.Manual&&!plan.UpdatedOnline)&&status!="";
+        readStatus.Text=!opt.Enabled?"请在节点管理中开启联动":planBusy?
+            (planQuery==PlanQuery.Manual?"正在向服务商查询最新用量…":"正在核对套餐记录…"):
+            !SyncAllowed?(status==""?"可授权在线刷新，也可仅重读 FlClash 的缓存":status):
+            status==QuotaSource.Reauthorize?status:status==""?next:status+"  ·  "+next;
+        readStatus.Foreground=C(issue||stale?Amber:planQuery==PlanQuery.Manual&&!planBusy&&plan.UpdatedOnline?Mint:Dim);
+        readStatus.ToolTip=readStatus.Text;
         Content(syncToggle,"",SyncAllowed?"在线同步已开":"仅本地",SyncAllowed?Mint:Dim,13);
         Content(alertToggle,"",opt.QuotaAlerts?"提醒已开":"提醒已关",opt.QuotaAlerts?Mint:Dim,13);
-        Content(cadenceToggle,"",Adaptive?"固定 6 小时":"启用智能同步",Text,13);
-        cadenceToggle.IsEnabled=SyncAllowed&&opt.Enabled&&!planBusy;
-        syncToggle.IsEnabled=Store.Persistent&&!planBusy&&opt.Enabled;localRefresh.IsEnabled=!planBusy&&opt.Enabled;
+        RenderRefresh(now);
+        syncToggle.IsEnabled=Store.Persistent&&!planBusy&&opt.Enabled;
+        localRefresh.IsEnabled=!planBusy&&opt.Enabled;
         planAlertRules.Text="用量达 70%、80%、90%、95%、98% 和临近用完时提醒。预计可用不足 24 小时、6 小时、2 小时或 30 分钟时预警，另有到期提醒。";
         logLabel.Text=SizeLabel(Store.LogBytes())+" / 10 MB";
         nodeSizeLabel.Text=SizeLabel(Store.NodeBytes())+" / 2 MB";
@@ -217,9 +247,11 @@ public partial class MonitorApp {
         sourceLabel=Label(page,45,184,450,"",13,Dim);
         paceLabel=Label(page,45,213,462,"",13,Dim,true);
         cadenceLabel=Label(page,27,273,365,"",14,Text,true);
-        cadenceToggle=ActionButton(page,402,263,122,33,"","","智能同步可随风险缩短到 30 分钟，固定同步始终为 6 小时",ToggleCadence,ButtonFill,Text,13);
+        onlineRefresh=ActionButton(page,402,263,122,34,"refresh","立即刷新","向服务商查询最新用量",RefreshOnline,Mint,Dark,13,15);
+        ToolTipService.SetShowOnDisabled(onlineRefresh,true);
         readStatus=Label(page,27,317,365,"",12,Dim);
-        localRefresh=ActionButton(page,402,308,122,33,"","重读本地记录","重新读取 FlClash 订阅和本机缓存，不额外联网",()=>ReadPlan(false),ButtonFill,Text,13);
+        readStatus.IsHitTestVisible=true;
+        localRefresh=ActionButton(page,402,308,122,33,"","重读本地记录","重新读取 FlClash 订阅和本机缓存，不额外联网",()=>ReadPlan(PlanQuery.Local),ButtonFill,Text,13);
         planAlertRules=Label(page,27,357,495,"",13,Dim);planAlertRules.TextWrapping=TextWrapping.Wrap;
         Box(page,26,419,498,1,0,Line);
         Label(page,26,439,230,"本地存储",15,Text,true);
@@ -233,7 +265,22 @@ public partial class MonitorApp {
         ActionButton(page,433,565,91,35,"","完成","完成",()=>dialog.Close(),Mint,Dark,13);
         try{
             RenderPlan();
-            if(preview)ImageOf(page,"quota");else dialog.ShowDialog();
+            if(preview){
+                if(!onlineRefresh.IsEnabled||!localRefresh.IsEnabled||!cadenceLabel.Text.Contains("智能同步"))
+                    throw new InvalidOperationException("Missing online refresh or smart cadence");
+                ImageOf(page,"quota");
+                var original=plan.Cache;
+                plan.Cache=new QuotaCache{Key="demo",Usage=SampleUsage(true),Attempt=UsageInfo.Now-180};
+                Usage.Used=Usage.Total;
+                RenderPlan();ImageOf(page,"quota-empty");
+                if(!onlineRefresh.IsEnabled||!cadenceLabel.Text.Contains("30 分钟"))throw new InvalidOperationException("Empty bill refresh unavailable");
+                plan.Cache.Attempt=UsageInfo.Now;RenderPlan();
+                if(onlineRefresh.IsEnabled||!localRefresh.IsEnabled)throw new InvalidOperationException("Wrong cooldown state");
+                ImageOf(page,"quota-cooldown");
+                plan.Cache.Attempt=UsageInfo.Now-180;planBusy=true;planQuery=PlanQuery.Manual;RenderPlan();
+                if(onlineRefresh.IsEnabled||localRefresh.IsEnabled||syncToggle.IsEnabled)throw new InvalidOperationException("Concurrent query allowed");
+                planBusy=false;planQuery=PlanQuery.Automatic;plan.Cache=original;
+            }else dialog.ShowDialog();
         }finally{planDialog=null;}
     }
 static Canvas PlanCard(UsageInfo u,string title,bool demo,Action dismiss,Forecast forecast=null){
@@ -268,12 +315,11 @@ static Canvas PlanCard(UsageInfo u,string title,bool demo,Action dismiss,Forecas
     }
     void PreviewPlan(){
         var original=plan.Cache;
-        DeviceConfig.Current.AdaptiveQuota=true;
         plan.Cache=new QuotaCache{Key="demo",Usage=SampleUsage(false),Attempt=UsageInfo.Now-180};
         Usage.Used=(long)(124.5*UsageInfo.G);
         plan.Cache.Trend.Add(new BillPoint{At=Usage.Updated-7200,Used=Usage.Used-4*UsageInfo.G});
         PlanPanel();
-        plan.Cache=original;DeviceConfig.Current.AdaptiveQuota=false;RenderPlan();
+        plan.Cache=original;RenderPlan();
         var card=PlanCard(SampleUsage(true),"流量可能很快用尽",false,()=>{},new Forecast{Balance=5*UsageInfo.G,BytesPerSecond=UsageInfo.G/1100.0,Span=240,Local=true});
         var visual=Wrap(card);ImageOf(card,"quota-warning");GC.KeepAlive(visual);
     }

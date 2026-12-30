@@ -61,13 +61,15 @@ internal static class LocalProfile {
         }
     }
 }
+public enum PlanQuery { Local, Automatic, Manual }
 public sealed class PlanRead {
     public QuotaCache Cache=new QuotaCache();
     public string Status="";
-    public bool Connected;
+    public bool Connected,UpdatedOnline;
     public string Profile="";
 }
 public static class QuotaSource {
+    public const string Reauthorize="订阅已变化，请重新授权";
     const string CachePath=@"data\quota.json";
     internal static bool Suitable(Uri address){
         return address!=null&&address.IsAbsoluteUri&&address.Scheme==Uri.UriSchemeHttps&&address.IsDefaultPort&&
@@ -85,15 +87,31 @@ public static class QuotaSource {
         if(!Uri.TryCreate(url,UriKind.Absolute,out uri)||!Suitable(uri))throw new Offline("仅支持标准 HTTPS 订阅域名");
         return uri.IdnHost.ToLowerInvariant();
     }
-    static UsageInfo Fetch(Uri uri,out string status){
-        status="查询未完成";
+    internal delegate UsageInfo ReadProfile(bool includeAddress,out string key,out string address,out string profile);
+    internal delegate UsageInfo RequestUsage(Uri uri,out string status,out long retryAfter);
+    internal static long ServerWait(HttpResponseMessage response,long now){
+        var retry=response.Headers.RetryAfter;
+        if(retry!=null){
+            if(retry.Delta.HasValue&&retry.Delta.Value.TotalSeconds>0)
+                return now+(long)Math.Ceiling(retry.Delta.Value.TotalSeconds);
+            if(retry.Date.HasValue&&retry.Date.Value.ToUnixTimeSeconds()>now)
+                return retry.Date.Value.ToUnixTimeSeconds();
+        }
+        return (int)response.StatusCode==429?now+900:0;
+    }
+    static UsageInfo Fetch(Uri uri,out string status,out long retryAfter){
+        status="查询未完成";retryAfter=0;
         using(var handler=new HttpClientHandler{SslProtocols=System.Security.Authentication.SslProtocols.Tls12,UseProxy=false,UseCookies=false,AllowAutoRedirect=false,UseDefaultCredentials=false})
         using(var client=new HttpClient(handler){Timeout=TimeSpan.FromSeconds(12)})
         using(var request=new HttpRequestMessage(HttpMethod.Get,uri)){
             request.Headers.UserAgent.ParseAdd(Releases.Agent);
             request.Headers.CacheControl=new System.Net.Http.Headers.CacheControlHeaderValue{NoCache=true};
             using(var response=client.SendAsync(request,HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult()){
-                if(!response.IsSuccessStatusCode){status="服务商返回 "+(int)response.StatusCode;return null;}
+                if(!response.IsSuccessStatusCode){
+                    retryAfter=ServerWait(response,UsageInfo.Now);
+                    status=(int)response.StatusCode==429?"服务商限流":"服务商返回 "+(int)response.StatusCode;
+                    return null;
+                }
                 IEnumerable<string> values;
                 if(!response.Headers.TryGetValues("subscription-userinfo",out values)){
                     status="服务商未提供用量头";return null;
@@ -121,39 +139,51 @@ public static class QuotaSource {
         return "同步失败";
     }
     // Synchronous worker only, never held on the WPF thread. Reserve the time slot before sending.
-    public static PlanRead Check(bool allowOnline,bool adaptive=false,int risk=0,string hintKey=""){
+    public static PlanRead Check(PlanQuery query,bool allowOnline,int risk,string hintKey){
+        return CheckUsing(query,allowOnline,risk,hintKey,LocalProfile.Read,Fetch);
+    }
+    internal static PlanRead CheckUsing(PlanQuery query,bool allowOnline,int risk,string hintKey,ReadProfile read,RequestUsage fetch){
         var r=new PlanRead();
         if(Store.Demo)return r;
-        allowOnline=allowOnline&&DeviceConfig.Bound;
+        bool manual=query==PlanQuery.Manual;
+        bool online=allowOnline&&DeviceConfig.Bound&&query!=PlanQuery.Local;
         using(var gate=new Mutex(false,@"Local\NetworkAssistantQuota_2F149")){
             bool held=false;
             try{
                 try{held=gate.WaitOne(500);}catch(AbandonedMutexException){held=true;}
-                if(!held){r.Status="用量同步中";return r;}
                 var cache=Store.Load<QuotaCache>(CachePath);
                 if(cache.Usage!=null&&!cache.Usage.Valid)cache.Usage=null;
                 r.Cache=cache;
+                if(!held){r.Status="用量正在同步，请稍后再试";return r;}
                 string key,url;
                 if(cache.Key!=hintKey)risk=0;
-                var local=LocalProfile.Read(allowOnline&&cache.Due(UsageInfo.Now,adaptive,risk),out key,out url,out r.Profile);
+                bool includeAddress=online&&cache.ShouldFetch(query,UsageInfo.Now,risk);
+                var local=read(includeAddress,out key,out url,out r.Profile);
                 r.Connected=true;
                 if(key!=cache.Key){
-                    risk=0;long reserved=cache.Attempt;
-                    r.Cache=cache=new QuotaCache{Key=key,Attempt=reserved};
+                    risk=0;
+                    r.Cache=cache=new QuotaCache{Key=key,Attempt=cache.Attempt,RetryAfter=cache.RetryAfter};
                 }
                 bool changed=cache.Adopt(local);
                 if(changed)risk=0;
-                if(allowOnline&&cache.Due(UsageInfo.Now,adaptive,risk)&&url.Length>0){
+                if(manual&&!online)r.Status=DeviceConfig.Bound?"网络不可用，请联网后重试":"请先授权在线同步";
+                else if(manual&&cache.ManualWait(UsageInfo.Now)>0)r.Status="请稍后刷新";
+                else if(includeAddress&&cache.ShouldFetch(query,UsageInfo.Now,risk)){
                     Uri address;
-                    if(!Uri.TryCreate(url,UriKind.Absolute,out address)||key!=DeviceConfig.Current.ApprovedProfile||!Approved(address)){
-                        r.Status="订阅已变化，请重新授权";
+                    if(String.IsNullOrEmpty(url)||!Uri.TryCreate(url,UriKind.Absolute,out address)||key!=DeviceConfig.Current.ApprovedProfile||!Approved(address)){
+                        r.Status=Reauthorize;
                     }else{
-                        cache.Attempt=UsageInfo.Now;cache.Failed=true;
+                        cache.Attempt=UsageInfo.Now;cache.Failed=true;cache.RetryAfter=0;
+                        cache.Failures=Math.Max(0,Math.Min(3,cache.Failures))+1;
                         cache.Issue="上次同步未完成";
                         if(!Store.Save(CachePath,cache)){r.Status="无法保存同步时间，已跳过查询";return r;}
                         try{
-                            var live=Fetch(address,out r.Status);
-                            if(live!=null){cache.Adopt(live);cache.Failed=false;}
+                            var live=fetch(address,out r.Status,out cache.RetryAfter);
+                            if(live!=null&&live.Valid){
+                                r.UpdatedOnline=cache.Adopt(live);
+                                if(!r.UpdatedOnline)r.Status="已保留时间较新的账单";
+                                cache.Failed=false;cache.Failures=0;cache.RetryAfter=0;
+                            }else if(String.IsNullOrEmpty(r.Status))r.Status="服务商未提供有效用量";
                         }catch(Exception e){
                             r.Status=ErrorCode(e);
                         }
@@ -161,7 +191,7 @@ public static class QuotaSource {
                     }
                 }
                 if(changed&&!Store.Save(CachePath,cache))r.Status="本次同步未能保存";
-                if(r.Status==""&&cache.Failed)r.Status=String.IsNullOrWhiteSpace(cache.Issue)?"同步失败":cache.Issue;
+                if(query!=PlanQuery.Local&&r.Status==""&&cache.Failed)r.Status=String.IsNullOrWhiteSpace(cache.Issue)?"同步失败":cache.Issue;
             }catch(Offline e){r.Status=e.Message;}
             catch{r.Status="暂时无法读取订阅";}
             finally{if(held)gate.ReleaseMutex();}

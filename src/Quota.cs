@@ -63,7 +63,9 @@ public sealed class UsageInfo {
     }
 }
 public sealed partial class QuotaCache {
-    public const int Interval=21600;
+    public const int MaxInterval=21600,ManualInterval=60;
+    public long EmptySince,RetryAfter;
+    public int Failures;
     public string Key="";
     public long Attempt;
     public bool Failed;
@@ -72,6 +74,10 @@ public sealed partial class QuotaCache {
     public bool Adopt(UsageInfo usage){
         if(usage==null||!usage.Valid)return false;
         if(Usage!=null&&Usage.Valid&&(Usage.Updated>usage.Updated||Usage.Updated==usage.Updated&&(!usage.Remote||Usage.Remote)))return false;
+        if(usage.Left!=0)EmptySince=0;
+        else if(Usage==null||Usage.Left!=0||Usage.Total!=usage.Total||Usage.Expires!=usage.Expires)
+            EmptySince=usage.Updated;
+        else if(EmptySince<=0||EmptySince>usage.Updated)EmptySince=Usage.Updated;
         Track(usage);Usage=usage;return true;
     }
 }
@@ -89,6 +95,10 @@ public sealed class QuotaReminder {
         // A later bill can reflect a monthly reset even when the subscription expiry is unchanged.
         if(LastTotal!=u.Total||(u.Updated>LastUpdate&&u.Used<LastUsed&&
                (u.Percent<70||LastUsed-u.Used>=u.Total/10))){Level=Pace=0;PaceAt=0;}
+        // A small top-up can leave the account above the usual 90% warning.
+        if(LastTotal>0&&LastUsed>=LastTotal&&u.Left>0&&u.Updated>LastUpdate){
+            Level=Math.Min(Level,u.UsageLevel());Pace=0;PaceAt=0;
+        }
         if(u.Expires!=LastExpiry)Expiry=0;
         LastUsed=u.Used;LastTotal=u.Total;LastExpiry=u.Expires;LastUpdate=u.Updated;
         int use=u.UsageLevel(),exp=u.ExpiryLevel(now);

@@ -59,22 +59,37 @@ public sealed partial class QuotaCache {
         }
         return observed!=null&&(bill==null||observed.Seconds<bill.Seconds)?observed:bill;
     }
-    public int Cadence(long now,bool adaptive,int observedRisk=0){
+    // Smart scheduling is the only online policy. The clock for an exhausted
+    // account starts at the first zero bill, not at every subsequent poll.
+    public int Cadence(long now,int observedRisk=0){
         var u=Usage;
-        if(!adaptive||Failed||u==null||!u.Valid||u.Stale(now)||u.Left==0||u.ExpiryLevel(now)==4)return Interval;
+        if(Failed)return Failures==1?1800:Failures==2?3600:Failures==3?7200:MaxInterval;
+        if(u==null||!u.Valid||u.Stale(now)||u.ExpiryLevel(now)==4)return MaxInterval;
+        if(u.Left==0){
+            long first=EmptySince>0&&EmptySince<=u.Updated?EmptySince:u.Updated;
+            long age=u.Updated-first;
+            return age<7200?1800:age<43200?3600:7200;
+        }
         var bill=Estimate(now);
         int risk=Math.Max(observedRisk,bill==null?0:bill.Risk);
-        if(risk>=3)return 1800;
+        if(u.UsageLevel()>=99||risk>=3)return 1800;
         if(u.UsageLevel()>=90||risk==2)return 3600;
         if(u.UsageLevel()>=70||risk==1)return 7200;
-        return Interval;
+        return MaxInterval;
     }
-    public long Next(long now,bool adaptive,int risk=0){
+    public long Next(long now,int risk=0){
         long anchor=Attempt;
-        if(adaptive&&Usage!=null&&Usage.Valid)anchor=Math.Max(anchor,Usage.Updated);
-        return anchor<=0?0:anchor+Cadence(now,adaptive,risk);
+        if(Usage!=null&&Usage.Valid)anchor=Math.Max(anchor,Usage.Updated);
+        return Math.Max(RetryAfter,anchor<=0?0:anchor+Cadence(now,risk));
     }
-    public bool Due(long now,bool adaptive=false,int risk=0){return now>=Next(now,adaptive,risk)&&now>=Attempt;}
+    public long ManualWait(long now){
+        long ready=Attempt<=0?0:Attempt+ManualInterval;
+        return Math.Max(0,Math.Max(ready,RetryAfter)-now);
+    }
+    public bool Due(long now,int risk=0){return now>=Next(now,risk)&&now>=Attempt;}
+    public bool ShouldFetch(PlanQuery query,long now,int risk=0){
+        return query==PlanQuery.Manual?ManualWait(now)==0:query==PlanQuery.Automatic&&Due(now,risk);
+    }
 }
 // Reuse FlClash connection snapshots. Count only byte deltas of known proxy chains in the matching profile.
 public sealed class QuotaMeter {
